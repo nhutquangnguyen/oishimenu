@@ -1,10 +1,116 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    // TEMPORARY: Allow all access for debugging admin system
-    // This is a temporary solution to get admin system working
+
+    // Replaces `match /{document=**} { allow read, write: if true }`, which
+    // was committed as a "TEMPORARY" debugging measure and left the whole
+    // database world-readable and world-writable.
+
+    // ---- helpers -------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    // Admin is granted by a custom claim, not by the `admins` collection:
+    // that collection is queried by email with arbitrary document ids, and
+    // security rules cannot run a query. Set the claim once per admin with
+    // the Admin SDK:
+    //   admin.auth().setCustomUserClaims(uid, { admin: true })
+    function isAdmin() {
+      return isSignedIn() && request.auth.token.admin == true;
+    }
+
+    function ownsRestaurant(restaurantId) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/restaurants/$(restaurantId))
+        && get(/databases/$(database)/documents/restaurants/$(restaurantId))
+             .data.ownerId == request.auth.uid;
+    }
+
+    // The app falls back to `restaurantId = currentRestaurant?.id || user.uid`,
+    // so a restaurant whose id IS the owner's uid is the common case and is
+    // accepted without the extra document read.
+    function mayActFor(restaurantId) {
+      return isAdmin()
+        || (isSignedIn() && request.auth.uid == restaurantId)
+        || ownsRestaurant(restaurantId);
+    }
+
+    function ownsDoc() {
+      return mayActFor(resource.data.restaurantId);
+    }
+
+    function ownsIncoming() {
+      return mayActFor(request.resource.data.restaurantId);
+    }
+
+    // ---- restaurants ----------------------------------------------------
+    // Public read: the customer-facing QR menu renders from this document.
+    match /restaurants/{restaurantId} {
+      allow read: if true;
+      allow create: if isSignedIn()
+                    && request.resource.data.ownerId == request.auth.uid;
+      allow update, delete: if mayActFor(restaurantId);
+
+      // Menus, tables, categories and anything else filed under a
+      // restaurant inherit the same owner, and stay publicly readable so
+      // the QR menu works for diners who are not signed in.
+      match /{sub=**} {
+        allow read: if true;
+        allow write: if mayActFor(restaurantId);
+      }
+    }
+
+    // ---- orders ---------------------------------------------------------
+    // A diner at a table places an order without signing in, so create is
+    // open; reading and changing orders is restricted to the restaurant.
+    match /orders/{orderId} {
+      allow read, update, delete: if ownsDoc();
+      allow create: if request.resource.data.restaurantId is string;
+    }
+
+    // ---- restaurant-scoped back office -----------------------------------
+    match /recipes/{id} {
+      allow read, update, delete: if ownsDoc();
+      allow create: if ownsIncoming();
+    }
+
+    match /ingredients/{id} {
+      allow read, update, delete: if ownsDoc();
+      allow create: if ownsIncoming();
+    }
+
+    match /purchases/{id} {
+      allow read, update, delete: if ownsDoc();
+      allow create: if ownsIncoming();
+    }
+
+    match /inventory_transactions/{id} {
+      allow read, update, delete: if ownsDoc();
+      allow create: if ownsIncoming();
+    }
+
+    match /analytics/{id} {
+      allow read, update, delete: if ownsDoc();
+      allow create: if ownsIncoming();
+    }
+
+    // ---- users ----------------------------------------------------------
+    match /users/{userId} {
+      allow read, write: if isAdmin()
+                         || (isSignedIn() && request.auth.uid == userId);
+    }
+
+    // ---- admins ----------------------------------------------------------
+    // Readable by admins only; the roster is not public. Membership is
+    // managed out of band together with the custom claim above.
+    match /admins/{adminId} {
+      allow read, write: if isAdmin();
+    }
+
+    // ---- default deny -----------------------------------------------------
     match /{document=**} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
   }
 }
